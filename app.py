@@ -71,9 +71,12 @@ if uploaded_files:
 
                         pdf_paths.append(pdf_path)
 
-                    vector_store = build_vector_store(pdf_paths)
+                    vector_store, hybrid_retriever = build_vector_store(pdf_paths)
 
                     st.session_state.vector_store = vector_store
+                    st.session_state.hybrid_retriever = hybrid_retriever
+
+
                     st.session_state.processed_files = [
                         file.name for file in uploaded_files
                     ]
@@ -129,7 +132,7 @@ if question:
 
                     answer, sources = answer_question(
                         question,
-                        st.session_state.vector_store,
+                        st.session_state.hybrid_retriever,
                         llm,
                         chat_history=st.session_state.messages[:-1],
                     )
