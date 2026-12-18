@@ -1,0 +1,862 @@
+MODULE 9 — ADVANCED RAG: COMPLETE INTERVIEW REVISION
+StudyMate project notes | Concepts, implementation, formulas and interview Q&A
+
+====================================================================
+1. MODULE GOAL AND RAG PIPELINE
+====================================================================
+
+RAG (Retrieval-Augmented Generation) retrieves relevant external information and supplies it to an LLM as context before the LLM generates an answer.
+
+Typical pipeline:
+1. Load documents.
+2. Split documents into chunks.
+3. Generate embeddings for chunks.
+4. Store vectors in a vector index.
+5. Retrieve relevant chunks for a user question.
+6. Optionally rerank retrieved chunks.
+7. Build context from selected chunks.
+8. Generate an answer using the LLM.
+9. Return source citations.
+
+RAG is useful for private or changing knowledge, and can provide evidence from source documents without retraining the LLM. RAG does not guarantee correctness: retrieval, context construction and generation can all fail.
+
+====================================================================
+2. DOCUMENT LOADING, CHUNKING AND METADATA
+====================================================================
+
+Document loading:
+- A loader extracts text and metadata from files.
+- StudyMate uses PyPDFLoader.
+- Each loaded page is a Document with `page_content` and `metadata`.
+
+Metadata:
+- Information stored with a document, such as filename, page number, title or source identifier.
+- Add metadata before splitting so chunks inherit it.
+- Metadata enables citations, filtering and tracing results to their source.
+- StudyMate adds `filename` metadata and preserves the PDF `page` metadata.
+- Displayed page numbers use `page index + 1` when the loader uses zero-based indexing.
+
+Chunking:
+- Splitting long documents into smaller passages called chunks.
+- Needed because embedding models and LLMs have input/context limits.
+- Helps retrieve focused evidence rather than passing entire documents.
+
+StudyMate:
+    RecursiveCharacterTextSplitter(
+        chunk_size=500,
+        chunk_overlap=50
+    )
+
+- `chunk_size=500` means a target chunk length of 500 characters.
+- `chunk_overlap=50` means adjacent chunks share 50 characters.
+
+Chunk-size trade-offs:
+- Small chunks: focused results, but may lose surrounding context.
+- Large chunks: more context, but can contain irrelevant text and use more tokens.
+- Overlap helps preserve information across boundaries.
+- Too much overlap creates duplication and a larger index.
+- Tune using actual documents and evaluation questions; no universal best size exists.
+
+RecursiveCharacterTextSplitter:
+- Splits using a hierarchy of separators.
+- Attempts to preserve natural boundaries such as paragraphs and sentences.
+
+Other approaches:
+- Fixed-size chunking: fixed character/token length.
+- Semantic chunking: split based on changes in meaning.
+- Structure-aware chunking: use headings, sections, paragraphs or pages.
+
+If retrieval misses information, inspect extracted text and actual chunks before changing the retriever.
+
+====================================================================
+3. EMBEDDINGS AND VECTOR SEARCH
+====================================================================
+
+An embedding is a numerical vector representation of text. Embedding models map semantically related text into nearby vector positions.
+
+Example: "How does gradient descent work?" and "Gradient descent updates parameters using gradients." may be semantically close despite different wording.
+
+Cosine similarity:
+    cosine_similarity(A, B) = (A dot B) / (||A|| * ||B||)
+
+It compares the direction of two vectors. With normalized vectors, dot product is equivalent to cosine similarity.
+
+Semantic search:
+- Finds conceptually similar text.
+- Can work even when query and passage use different words.
+- May miss exact technical terms or identifiers.
+
+StudyMate embedding model: `sentence-transformers/all-MiniLM-L6-v2`
+
+Configuration:
+    HuggingFaceEmbeddings(
+        model_name="sentence-transformers/all-MiniLM-L6-v2",
+        model_kwargs={"device": "cpu"},
+        encode_kwargs={"normalize_embeddings": True}
+    )
+
+Gemini embedding API had rate-limit/request problems, so StudyMate switched to this local Hugging Face embedding model running on CPU.
+
+FAISS:
+- Facebook AI Similarity Search.
+- Library for efficient similarity search over dense vectors.
+- StudyMate stores chunk embeddings in FAISS.
+
+Example:
+    vector_store = FAISS.from_documents(chunks, embeddings)
+    results = vector_store.similarity_search(question, k=4)
+
+`k=4` means return four nearest results.
+
+Limitations:
+- Similarity is not factual correctness.
+- Semantic retrieval can miss exact keyword matches.
+- Quality depends on chunking, embedding model and index configuration.
+
+====================================================================
+4. MAXIMUM MARGINAL RELEVANCE (MMR)
+====================================================================
+
+MMR = Maximum Marginal Relevance.
+
+Purpose: Select documents that are relevant to the query while reducing redundancy among selected documents.
+
+Ordinary similarity search may return multiple nearly identical chunks. MMR encourages diversity so the final context covers more useful information.
+
+Conceptual objective:
+    MMR = relevance to query - redundancy with already selected results
+
+Common form:
+    MMR = lambda * Sim(D, Q) - (1 - lambda) * max Sim(D, selected_documents)
+
+D = candidate document; Q = query. `lambda` controls relevance versus diversity:
+- lambda near 1: prioritize query relevance.
+- lambda near 0: prioritize diversity.
+- Intermediate value: balance both.
+
+StudyMate configuration:
+    vector_store.max_marginal_relevance_search(
+        search_query,
+        k=4,
+        fetch_k=10,
+        lambda_mult=0.75
+    )
+
+- `k=4`: final documents returned.
+- `fetch_k=10`: candidate pool considered by MMR.
+- `lambda_mult=0.75`: favors relevance while allowing some diversity.
+
+MMR strengths:
+- Reduces repetitive passages.
+- Improves coverage of different aspects of a question.
+- Uses context-window space more effectively.
+
+MMR limitations:
+- Does not guarantee every selected result is relevant.
+- Too much diversity can exclude a highly relevant passage.
+- MMR is not Hybrid Search.
+
+Interview answer:
+"MMR balances query relevance and diversity. It helps avoid returning several near-duplicate passages, so the final context contains a broader set of useful information."
+
+Similarity Search vs MMR:
+- Similarity Search ranks by query similarity.
+- MMR considers query relevance and redundancy among selected results.
+
+====================================================================
+5. BM25 KEYWORD RETRIEVAL
+====================================================================
+
+BM25 = Best Matching 25. A lexical/keyword-based ranking algorithm used in information retrieval.
+
+At a high level BM25 considers:
+- Term Frequency (TF): how often a query term appears in a document.
+- Inverse Document Frequency (IDF): rarer terms can be more informative.
+- Document-length normalization.
+
+Useful for exact terms:
+- Technical names, acronyms, error codes, function names and identifiers.
+
+BM25 strengths:
+- Strong exact keyword matching.
+- Can find a term that semantic retrieval overlooks.
+
+BM25 limitations:
+- May miss relevant passages that use different wording.
+- Does not capture semantic meaning like an embedding model.
+
+StudyMate:
+    bm25_retriever = BM25Retriever.from_documents(chunks)
+    bm25_retriever.k = 4
+
+The `rank_bm25` dependency was installed. `BM25Retriever` is imported from `langchain_community.retrievers`.
+
+Vector search vs BM25:
+- Vector search: semantic similarity.
+- BM25: lexical/keyword matching.
+
+====================================================================
+6. HYBRID SEARCH
+====================================================================
+
+Hybrid Search combines different retrieval methods, commonly:
+- Dense semantic retrieval, such as FAISS.
+- Sparse/lexical keyword retrieval, such as BM25.
+
+Why combine them?
+- FAISS can find semantically similar passages.
+- BM25 can find exact terms and technical keywords.
+- Their strengths are complementary.
+
+StudyMate setup:
+    faiss_retriever = vector_store.as_retriever(
+        search_type="mmr",
+        search_kwargs={"k": 4, "fetch_k": 10, "lambda_mult": 0.75}
+    )
+
+    bm25_retriever = BM25Retriever.from_documents(chunks)
+    bm25_retriever.k = 4
+
+    hybrid_retriever = EnsembleRetriever(
+        retrievers=[faiss_retriever, bm25_retriever],
+        weights=[0.5, 0.5]
+    )
+
+Weights `[0.5, 0.5]` give equal weighting to the two retrievers in the ensemble fusion. Weights should be tuned using evaluation, not guessed.
+
+Hybrid Search strengths:
+- Combines meaning-based and exact keyword retrieval.
+- Can improve coverage for technical documents and varied query wording.
+
+Trade-offs:
+- More components and configuration.
+- More computation.
+- Needs a way to combine ranked results.
+
+Interview answer:
+"Hybrid Search combines dense vector retrieval and sparse keyword retrieval. FAISS finds semantic matches, while BM25 finds lexical matches. Combining them can improve retrieval coverage."
+
+====================================================================
+7. RECIPROCAL RANK FUSION (RRF)
+====================================================================
+
+RRF = Reciprocal Rank Fusion. It combines ranked lists from multiple retrievers into one ranking.
+
+Why: FAISS similarity scores and BM25 scores are on different scales and should not necessarily be compared directly. RRF combines rank positions instead.
+
+Formula:
+    RRF_score(document) = sum over retrievers [1 / (c + rank(document))]
+
+- `rank(document)` is the document's position in a retriever's list.
+- `c` is a smoothing constant, often 60.
+- Documents ranked highly by multiple retrievers receive a stronger fused score.
+
+Hybrid Search is the overall combination strategy. RRF is one method for fusing the ranked outputs. LangChain's `EnsembleRetriever` is used in this StudyMate hybrid setup.
+
+Do not confuse RRF with Cross-Encoder reranking.
+
+====================================================================
+8. CROSS-ENCODER RERANKING
+====================================================================
+
+Retrieval finds candidate documents from a large collection. Reranking reorders those candidates by relevance to the exact query.
+
+Pipeline:
+1. User question.
+2. Hybrid Search retrieves candidates.
+3. Cross-Encoder scores each query-document pair.
+4. Sort by score, highest first.
+5. Keep top N documents.
+6. Send those documents to the LLM.
+
+Cross-Encoder:
+- Receives question and passage together.
+- Produces a relevance score for the pair.
+- Usually more precise for relevance scoring than a bi-encoder.
+- More expensive because each pair must be evaluated.
+
+Bi-Encoder vs Cross-Encoder:
+
+Bi-Encoder:
+- Encodes query and document separately.
+- Compares vectors.
+- Efficient for searching large collections.
+- Useful for first-stage retrieval.
+
+Cross-Encoder:
+- Processes query and document together.
+- Directly scores their relevance.
+- Slower/more expensive.
+- Useful for reranking a smaller candidate set.
+
+StudyMate model: `cross-encoder/ms-marco-MiniLM-L-6-v2`
+
+Install/verify:
+    python -m pip install -U sentence-transformers
+    python -c "from sentence_transformers import CrossEncoder; print('CrossEncoder ready!')"
+
+Import:
+    from sentence_transformers import CrossEncoder
+    from functools import lru_cache
+
+Cached model loader:
+    @lru_cache(maxsize=1)
+    def load_reranker():
+        return CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+
+`lru_cache(maxsize=1)` reuses one loaded model instance instead of loading model weights for every question.
+
+Reranking function:
+    def rerank_documents(question, documents, reranker, top_n=4):
+        if not documents:
+            return []
+
+        pairs = [
+            [question, doc.page_content]
+            for doc in documents
+        ]
+        scores = reranker.predict(pairs)
+
+        ranked_documents = sorted(
+            zip(documents, scores),
+            key=lambda item: item[1],
+            reverse=True
+        )
+
+        return [
+            doc for doc, score in ranked_documents[:top_n]
+        ]
+
+Understanding:
+- Build `[question, passage]` pairs.
+- `predict()` returns relevance scores.
+- `zip()` associates each score with its original `Document`.
+- `sorted(..., reverse=True)` puts highest scores first.
+- `top_n=4` keeps four documents.
+- Returning original `Document` objects preserves filename/page metadata.
+
+Integration:
+    results = hybrid_retriever.invoke(search_query)
+    reranker = load_reranker()
+    results = rerank_documents(search_query, results, reranker, top_n=4)
+
+Reranking limitations:
+- Adds latency and compute.
+- Only reranks candidates already retrieved.
+- Cannot recover a relevant passage absent from the candidate set.
+- Does not eliminate hallucinations.
+- A relevance score is not a probability of factual correctness.
+
+Interview answer:
+"A Cross-Encoder takes the query and each retrieved passage together, scores relevance, and reorders candidates. It is generally more accurate for pairwise relevance than a bi-encoder but slower, so it is used after an efficient retriever."
+
+====================================================================
+9. RETRIEVAL EVALUATION METRICS
+====================================================================
+
+`K` means the number of top retrieved results being evaluated.
+
+PRECISION@K:
+- Question: Of the top K retrieved documents, how many are relevant?
+- Formula: Precision@K = relevant documents in top K / K
+- Example: 3 relevant passages among 5 retrieved -> Precision@5 = 3/5 = 0.60
+- Low precision means too many retrieved results are irrelevant.
+
+RECALL@K:
+- Question: Of all relevant documents, how many were retrieved in top K?
+- Formula: Recall@K = relevant retrieved in top K / total relevant documents
+- Example: 3 of 4 total relevant passages found -> Recall@5 = 3/4 = 0.75
+- Low recall means important relevant documents are being missed.
+
+Precision vs Recall:
+- Precision: avoid irrelevant retrieved results.
+- Recall: avoid missing relevant results.
+
+MEAN RECIPROCAL RANK (MRR):
+Measures how early the first relevant result appears.
+
+For one query:
+    RR = 1 / rank of first relevant result
+
+Examples:
+- Rank 1 -> 1.0
+- Rank 2 -> 0.5
+- Rank 4 -> 0.25
+
+For N queries:
+    MRR = sum(RR_i) / N
+
+MRR is useful when the first useful result should appear near the top.
+
+NORMALIZED DISCOUNTED CUMULATIVE GAIN (nDCG):
+Evaluates ranking quality using result position and graded relevance.
+
+Example relevance grades:
+- 3 = highly relevant
+- 2 = moderately relevant
+- 1 = slightly relevant
+- 0 = irrelevant
+
+Formulas:
+    DCG@K = sum from i=1 to K of (2^rel_i - 1) / log2(i + 1)
+    nDCG@K = DCG@K / IDCG@K
+
+IDCG is DCG when the same relevance grades are in ideal order.
+
+Range is normally 0 to 1:
+- 1 means ideal ranking.
+- Closer to 1 means better ranking.
+
+Quick comparison:
+- Precision@K: How many retrieved results are relevant?
+- Recall@K: How many relevant results did we find?
+- MRR: How early is the first relevant result?
+- nDCG: How good is the complete ranking, including graded relevance?
+
+====================================================================
+10. GROUND-TRUTH DATASET AND PRACTICAL EVALUATION
+====================================================================
+
+A ground-truth dataset contains evaluation questions and reference information, such as expected answers and relevant source passages/pages.
+
+Example:
+- Question: What is MMR?
+- Expected answer: A retrieval strategy balancing relevance and diversity.
+- Relevant source: PDF page 12.
+
+Why it matters:
+- Provides a reference for retrieval and answer evaluation.
+- Makes experiments repeatable.
+- Enables fair comparison between retrieval configurations.
+- Avoids judging quality only by whether one answer looks plausible.
+
+A future StudyMate benchmark:
+1. Create 20-30 questions from the roadmap PDF.
+2. Write expected/reference answers.
+3. Identify relevant source pages or chunk IDs.
+4. Run the same questions through each retrieval configuration.
+5. Calculate retrieval metrics.
+6. Evaluate generated answers separately.
+
+Compare:
+A. FAISS similarity search.
+B. FAISS + MMR.
+C. FAISS + BM25 Hybrid Search.
+D. Hybrid Search + Cross-Encoder reranking.
+
+Use the same questions and relevance labels for each version.
+
+Important: We studied this evaluation plan but did not implement a labelled benchmark dataset or calculate measured scores in StudyMate during this module.
+
+====================================================================
+11. RAGAS AND ANSWER EVALUATION
+====================================================================
+
+RAGAS is a framework for evaluating RAG applications.
+Documentation: https://docs.ragas.io/
+
+CONTEXT PRECISION:
+- Evaluates whether retrieved context is relevant to the question.
+- Considers whether relevant passages are ranked near the top.
+- Focuses on quality/order of retrieved context.
+
+CONTEXT RECALL:
+- Evaluates whether retrieved context contains the information needed to support the reference answer.
+- Focuses on coverage of necessary evidence.
+
+FAITHFULNESS:
+- Checks whether claims in the generated answer are supported by retrieved context.
+- Helps detect unsupported claims/hallucinations.
+- High faithfulness does not guarantee that the source context itself is true.
+
+ANSWER RELEVANCY:
+- Checks whether the generated answer addresses the user's question.
+- An answer can be generally correct but irrelevant to the question.
+
+ANSWER CORRECTNESS:
+- Compares the generated answer with a reference/expected answer.
+- Equivalent wording can still express the same correct meaning.
+
+Faithfulness vs Answer Correctness:
+- Faithfulness: Is the answer supported by retrieved context?
+- Answer Correctness: Does it agree with the expected answer?
+
+Context metrics evaluate retrieved evidence. Answer metrics evaluate generated responses.
+
+A good retriever does not guarantee a good answer. The LLM may misunderstand, omit or contradict the evidence. Retrieval and generation must be evaluated separately.
+
+====================================================================
+12. RAG FAILURE ANALYSIS AND DEBUGGING
+====================================================================
+
+Debug systematically. Do not immediately replace the LLM or change all parameters at once.
+
+1. DOCUMENT EXTRACTION
+   - Symptoms: missing, garbled or incorrectly extracted text.
+   - Action: Check extracted page text; scanned PDFs may need OCR.
+
+2. CHUNKING
+   - Symptoms: definition separated from explanation; chunks too broad/narrow.
+   - Action: Inspect chunks; adjust chunk size/overlap; consider structure-aware chunking.
+
+3. EMBEDDINGS/INDEX
+   - Symptoms: semantically relevant passages are not found.
+   - Action: Verify same embedding model is used for indexing and query; rebuild index if embedding model changes; compare models with a fixed evaluation set.
+
+4. RETRIEVAL
+   - Symptoms: exact terms or relevant passages are missing.
+   - Action: Inspect FAISS and BM25 outputs; try Hybrid Search; tune candidate count; inspect conversational query rewriting.
+
+5. MMR
+   - Symptoms: duplicate results or too much diversity.
+   - Action: Inspect results; tune `lambda_mult`, `fetch_k` and `k`. Higher `lambda` favors relevance; lower `lambda` favors diversity.
+
+6. RERANKING
+   - Symptoms: relevant candidates are ranked poorly.
+   - Action: Inspect results before and after reranking; verify query-passage pairs. Reranking cannot retrieve a document missing from the initial candidate set.
+
+7. CONTEXT CONSTRUCTION
+   - Symptoms: retrieved evidence is not actually sent to the LLM.
+   - Action: Inspect final context; check truncation, token limits and source IDs.
+
+8. PROMPT/GENERATION
+   - Symptoms: invented details or answer ignores context.
+   - Action: Require context-only answers, no guessing, and an explicit response when context is insufficient. Treat history as follow-up context, not factual evidence.
+
+9. CITATIONS
+   - Symptoms: wrong filename/page or invented source ID.
+   - Action: Build citations from retrieved Document metadata; preserve metadata; validate source IDs; do not let the LLM invent page numbers.
+
+Recommended debugging order:
+Extracted text -> chunks -> initial retrieval -> MMR/hybrid results -> reranked results -> final LLM context -> prompt/answer -> citations.
+
+Interview answer:
+"I trace the RAG pipeline stage by stage: extraction, chunks, retrieval, reranking, context construction, generation and citations. I identify the failing stage before changing parameters or the model."
+
+====================================================================
+13. OPTIMIZATION TRADE-OFFS
+====================================================================
+
+Smaller chunks:
++ Focused passages.
+- May lose surrounding context.
+
+Larger chunks:
++ More surrounding context.
+- More irrelevant text and token usage.
+
+More overlap:
++ Preserves context across chunk boundaries.
+- More duplicate content and index size.
+
+Higher k:
++ More evidence candidates.
+- More noise, token usage and latency.
+
+MMR:
++ More diversity, less redundancy.
+- May exclude highly similar relevant results if diversity is over-prioritized.
+
+Hybrid Search:
++ Semantic and lexical coverage.
+- More configuration and computation.
+
+Reranking:
++ Better candidate ordering.
+- Additional model inference latency.
+
+Stronger LLM:
++ May improve generation.
+- Higher cost/latency and does not fix missing evidence.
+
+Optimization rule: Change one component at a time and compare using the same evaluation set.
+
+====================================================================
+14. STUDYMATE IMPLEMENTATION SUMMARY
+====================================================================
+
+Project: StudyMate, a Streamlit PDF question-answering application.
+Directory: C:\Users\sande\AI\LangChain\generativeai\studymate
+Virtual environment: C:\Users\sande\AI\LangChain\.venv
+
+Main files:
+- `app.py`: Streamlit UI, upload flow and chat.
+- `rag.py`: loading, chunking, embeddings, retrieval, reranking, context, LLM call and citation logic.
+
+Run in PowerShell:
+    C:\Users\sande\AI\LangChain\.venv\Scripts\Activate.ps1
+    streamlit run app.py
+
+`rag.py` is imported by `app.py`. Do not run `rag.py` separately.
+
+Important packages/components used:
+- Streamlit
+- PyPDFLoader
+- RecursiveCharacterTextSplitter
+- FAISS
+- HuggingFaceEmbeddings
+- sentence-transformers
+- BM25Retriever
+- rank_bm25
+- EnsembleRetriever
+- CrossEncoder
+- Gemini chat model
+- dotenv
+
+Imports used for hybrid/reranking:
+    from langchain_community.retrievers import BM25Retriever
+    from langchain_classic.retrievers import EnsembleRetriever
+    from sentence_transformers import CrossEncoder
+
+In this environment, `from langchain.retrievers import EnsembleRetriever` was unavailable. The `langchain_classic.retrievers` path was used after installing/verifying `langchain-classic`.
+
+Configuration summary:
+- PDF loader: PyPDFLoader
+- Chunk size: 500
+- Chunk overlap: 50
+- Embedding model: all-MiniLM-L6-v2
+- Device: CPU
+- Normalized embeddings: True
+- Vector store: FAISS
+- FAISS retriever: MMR
+- MMR parameters: k=4, fetch_k=10, lambda_mult=0.75
+- BM25: k=4
+- Ensemble weights: [0.5, 0.5]
+- Cross-Encoder: cross-encoder/ms-marco-MiniLM-L-6-v2
+- Reranker: top_n=4
+- Citations: filename and page metadata
+
+Observed successful run:
+- 107 chunks indexed in one test run.
+- FAISS + BM25 hybrid retrieval initialized.
+- Cross-Encoder model downloaded and loaded.
+- Streamlit generated answers from the roadmap PDF.
+- Source citations displayed the PDF filename and page number.
+- The context-window question returned an answer with a source citation.
+
+Warnings observed:
+- Hugging Face unauthenticated warning: optional token can improve rate limits/download speed; public model downloaded successfully.
+- Gemini fixed sampling defaults warning: model may ignore temperature.
+- AFC recommendation warning: integration recommends a newer automatic function-calling interface.
+These were warnings, not evidence of reranker failure; the app ran successfully.
+
+Caching:
+Use `@lru_cache(maxsize=1)` on `load_reranker()` so the Cross-Encoder is reused rather than reloaded for every question.
+
+====================================================================
+15. INTERVIEW QUESTIONS AND MODEL ANSWERS
+====================================================================
+
+Q1. What is RAG?
+A. RAG retrieves external evidence and supplies it to an LLM as context to generate a grounded response.
+
+Q2. Why chunk documents?
+A. To split long documents into manageable passages and enable focused retrieval within model input/context limits.
+
+Q3. What is chunk overlap?
+A. Text repeated between adjacent chunks to reduce loss of context at boundaries.
+
+Q4. What are embeddings?
+A. Numerical vectors representing text, used to compare semantic similarity.
+
+Q5. What is FAISS?
+A. A library for efficient similarity search over dense vectors.
+
+Q6. What is MMR?
+A. A method that balances query relevance and diversity to reduce redundant retrieved passages.
+
+Q7. Explain k, fetch_k and lambda_mult.
+A. k is final result count; fetch_k is the candidate pool; lambda_mult controls relevance versus diversity.
+
+Q8. What is BM25?
+A. A lexical ranking algorithm based on term frequency, inverse document frequency and document-length normalization.
+
+Q9. What is Hybrid Search?
+A. Combining semantic vector search and keyword search to use both strengths.
+
+Q10. What is RRF?
+A. A rank-fusion method combining ranked lists using reciprocal rank scores.
+
+Q11. What is reranking?
+A. Reordering retrieved candidates using a more precise relevance model.
+
+Q12. Bi-Encoder vs Cross-Encoder?
+A. Bi-Encoders separately embed query/documents for efficient retrieval. Cross-Encoders jointly process query and passage for more precise but slower relevance scoring.
+
+Q13. Why rerank after Hybrid Search?
+A. Hybrid Search efficiently finds candidates; the Cross-Encoder improves their ordering for the exact query.
+
+Q14. Can reranking recover a missing passage?
+A. No. It only reorders the candidate set it receives.
+
+Q15. What is Precision@K?
+A. Relevant retrieved documents divided by K.
+
+Q16. What is Recall@K?
+A. Relevant retrieved documents divided by all relevant documents.
+
+Q17. What is MRR?
+A. Average reciprocal rank of the first relevant result across queries.
+
+Q18. What is nDCG?
+A. Ranking metric that considers position and graded relevance.
+
+Q19. What is a ground-truth dataset?
+A. Questions with reference answers and relevant evidence used for repeatable evaluation.
+
+Q20. What is RAGAS?
+A. A framework for evaluating RAG retrieval context and generated answers.
+
+Q21. What is Faithfulness?
+A. Whether answer claims are supported by retrieved context.
+
+Q22. What is Answer Relevancy?
+A. Whether the answer addresses the user's question.
+
+Q23. Faithfulness vs Answer Correctness?
+A. Faithfulness checks support from context; correctness compares with a reference answer.
+
+Q24. Context Precision vs Context Recall?
+A. Context Precision checks relevance/ranking of retrieved context; Context Recall checks whether it contains evidence needed for the reference answer.
+
+Q25. Can retrieval be good but answer quality poor?
+A. Yes. The LLM may misunderstand, omit or contradict retrieved evidence.
+
+Q26. How do you debug a poor RAG answer?
+A. Inspect extraction, chunks, retrieval, reranking, final context, prompt, answer and citations in order.
+
+Q27. Does increasing k always help?
+A. No. It may add useful evidence but can also add noise, tokens and latency.
+
+Q28. Does reranking eliminate hallucinations?
+A. No. It improves ranking but cannot guarantee grounded generation.
+
+Q29. Why preserve metadata?
+A. To trace retrieved chunks to original files/pages and produce accurate citations.
+
+Q30. Why cache the Cross-Encoder?
+A. To avoid repeatedly loading model weights and adding unnecessary latency.
+
+====================================================================
+16. FORMULA CHEAT SHEET
+====================================================================
+
+Cosine similarity:
+    cos(A, B) = (A dot B) / (||A|| * ||B||)
+
+Precision@K:
+    relevant retrieved in top K / K
+
+Recall@K:
+    relevant retrieved in top K / total relevant
+
+Reciprocal Rank:
+    RR = 1 / rank of first relevant result
+
+Mean Reciprocal Rank:
+    MRR = sum(RR_i) / number of queries
+
+Discounted Cumulative Gain:
+    DCG@K = sum[(2^rel_i - 1) / log2(i + 1)]
+
+Normalized DCG:
+    nDCG@K = DCG@K / IDCG@K
+
+RRF:
+    RRF_score(d) = sum_r [1 / (c + rank_r(d))]
+
+MMR concept:
+    relevance to query - redundancy with selected documents
+
+====================================================================
+17. QUICK DIFFERENCE TABLES
+====================================================================
+
+Similarity Search vs MMR:
+- Similarity Search: query similarity.
+- MMR: query relevance plus diversity.
+
+Vector Search vs BM25:
+- Vector Search: semantic similarity.
+- BM25: lexical/keyword matching.
+
+Hybrid Search vs RRF:
+- Hybrid Search: combines retrieval approaches.
+- RRF: fuses their ranked outputs.
+
+Retrieval vs Reranking:
+- Retrieval: finds candidates.
+- Reranking: reorders candidates.
+
+Bi-Encoder vs Cross-Encoder:
+- Bi-Encoder: separate encodings, efficient retrieval.
+- Cross-Encoder: joint pair scoring, slower reranking.
+
+Precision vs Recall:
+- Precision: how many retrieved results are relevant?
+- Recall: how many relevant results were found?
+
+MRR vs nDCG:
+- MRR: first relevant result position.
+- nDCG: overall ranking quality with graded relevance.
+
+Faithfulness vs Answer Correctness:
+- Faithfulness: supported by retrieved context?
+- Correctness: agrees with reference answer?
+
+====================================================================
+18. MODULE 9 COMPLETION CHECKLIST
+====================================================================
+
+Concepts:
+[ ] Explain the RAG pipeline.
+[ ] Explain loading, chunking, overlap and metadata.
+[ ] Explain embeddings and cosine similarity.
+[ ] Explain FAISS and vector retrieval.
+[ ] Explain MMR and its parameters.
+[ ] Explain BM25.
+[ ] Explain Hybrid Search.
+[ ] Explain RRF.
+[ ] Explain Cross-Encoder reranking.
+[ ] Compare Bi-Encoder and Cross-Encoder.
+[ ] Explain Precision@K and Recall@K.
+[ ] Explain MRR and nDCG.
+[ ] Explain ground-truth datasets.
+[ ] Explain RAGAS metrics.
+[ ] Explain RAG failure analysis and optimization.
+
+StudyMate implementation:
+[ ] Load PDFs with PyPDFLoader.
+[ ] Add filename metadata.
+[ ] Split with RecursiveCharacterTextSplitter.
+[ ] Generate local Hugging Face embeddings.
+[ ] Build FAISS vector store.
+[ ] Configure MMR.
+[ ] Build BM25 retriever.
+[ ] Combine retrievers using EnsembleRetriever.
+[ ] Rerank with CrossEncoder.
+[ ] Cache the CrossEncoder.
+[ ] Send selected documents to the LLM.
+[ ] Preserve filename/page metadata and display citations.
+
+Not yet implemented:
+[ ] Labelled ground-truth benchmark dataset.
+[ ] Measured Precision@K, Recall@K, MRR and nDCG.
+[ ] Formal RAGAS evaluation with recorded scores.
+[ ] Quantitative comparison of all retrieval variants.
+
+====================================================================
+19. ONE-MINUTE STUDYMATE PROJECT EXPLANATION
+====================================================================
+
+"StudyMate is a conversational PDF question-answering application built with Streamlit and LangChain. It loads PDFs using PyPDFLoader, splits them into overlapping chunks, and creates local sentence-transformer embeddings stored in FAISS.
+
+For retrieval, I use MMR to balance relevance and diversity. I added BM25 keyword retrieval and combined it with FAISS through an ensemble-based Hybrid Search approach. The retrieved candidates are reranked with a Cross-Encoder, cross-encoder/ms-marco-MiniLM-L-6-v2. The top passages are passed to a Gemini model to generate an answer.
+
+I preserve filename and page metadata so the application can display source citations. I also studied retrieval metrics such as Precision@K, Recall@K, MRR and nDCG, along with RAGAS concepts such as Context Precision, Context Recall, Faithfulness and Answer Relevancy.
+
+A future improvement is to create a labelled benchmark dataset and quantitatively compare retrieval configurations rather than relying only on manual testing."
+
+====================================================================
+END OF MODULE 9 COMPLETE REVISION NOTES
+====================================================================

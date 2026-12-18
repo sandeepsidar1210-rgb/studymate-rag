@@ -1,0 +1,454 @@
+MODULE 9 — ADVANCED RAG: INTERVIEW REVISION NOTES
+
+Scope:
+All topics covered in our Module 9 lessons, with StudyMate implementation patterns.
+Examples are illustrative, not a verified copy of the current repository.
+Conceptual topics are not claimed as implemented.
+
+====================================================================
+1. RAG FOUNDATIONS
+====================================================================
+
+Retrieval-Augmented Generation (RAG) retrieves external evidence at inference time and supplies it to an LLM as context. It does not update model weights.
+
+Pipelines:
+- Ingestion: load PDFs, preserve filename/page metadata, split text, embed, index.
+- Query: rewrite follow-ups, retrieve, rerank, build grounded prompt, generate and cite.
+
+Chunking & Embeddings:
+- Chunk size trades local precision against context.
+- Overlap reduces boundary losses, but adds duplicates.
+- Cosine similarity: `dot(a, b) / (norm(a) * norm(b))` — with normalized vectors, dot product is equivalent to cosine similarity.
+- FAISS is a vector search library, not a full database service.
+
+====================================================================
+2. MMR — IMPLEMENTED
+====================================================================
+
+Maximal Marginal Relevance (MMR) balances query relevance and diversity.
+
+Objective:
+Select candidate `d` maximizing:
+    lambda * sim(q, d) - (1 - lambda) * max sim(d, s)   (over already selected s)
+
+Parameters:
+- High `lambda` favors relevance; low `lambda` favors diversity.
+- `fetch_k` is the candidate pool; `k` is the returned count.
+
+Example:
+    retriever = vector_store.as_retriever(
+        search_type="mmr",
+        search_kwargs={"k": 4, "fetch_k": 10, "lambda_mult": 0.75}
+    )
+
+====================================================================
+3. BM25, HYBRID SEARCH AND RRF — IMPLEMENTED HYBRID
+====================================================================
+
+BM25 vs Dense Retrieval:
+- BM25 is lexical ranking based on term frequency saturation, inverse document frequency, and document-length normalization.
+- Good for exact terms, identifiers, and rare words.
+- Dense retrieval is good for paraphrases and semantic meaning.
+- Hybrid Search combines both.
+
+Example:
+    from langchain_community.retrievers import BM25Retriever
+    from langchain_classic.retrievers import EnsembleRetriever
+
+    bm25 = BM25Retriever.from_documents(child_chunks)
+    bm25.k = 4
+
+    hybrid = EnsembleRetriever(
+        retrievers=[retriever, bm25],
+        weights=[0.5, 0.5]
+    )
+
+Reciprocal Rank Fusion (RRF):
+    score(d) = sum_i w_i / (c + rank_i(d))   (for lists containing d)
+
+- Rank fusion avoids directly mixing incompatible raw scores.
+- `c` controls rank sensitivity.
+- MMR diversifies; RRF merges ranked lists.
+
+====================================================================
+4. CROSS-ENCODER RERANKING — IMPLEMENTED
+====================================================================
+
+Bi-Encoder vs Cross-Encoder:
+- Bi-encoder embeds query and document separately, allowing efficient search.
+- Cross-encoder jointly scores query-document pairs — usually more expensive, but useful for relevance ranking.
+- Strategy: retrieve broadly, then rerank a small candidate set.
+
+Example:
+    from sentence_transformers import CrossEncoder
+
+    reranker = CrossEncoder("cross-encoder/ms-marco-MiniLM-L-6-v2")
+
+    def rerank_documents(query, docs, reranker, top_n=6):
+        if not docs:
+            return []
+
+        scores = reranker.predict([(query, d.page_content) for d in docs])
+        return [
+            d for _, d in sorted(
+                zip(scores, docs),
+                key=lambda p: p[0],
+                reverse=True
+            )[:top_n]
+        ]
+
+Notes:
+- Scores are model-dependent, not necessarily probabilities.
+- More final documents can improve recall, but add noise and cost.
+
+====================================================================
+5. MULTI-QUERY RETRIEVAL — IMPLEMENTED
+====================================================================
+
+- Generate alternative phrasings of the same information need, retrieve for each, merge, and deduplicate.
+- Preserve the original query.
+- Improves recall, but increases latency and may cause query drift.
+- StudyMate generated up to three alternatives plus the original.
+
+====================================================================
+6. HYDE — IMPLEMENTED
+====================================================================
+
+Hypothetical Document Embeddings (HyDE):
+- Generate a hypothetical answer-like passage and use it for dense retrieval.
+- StudyMate used that passage with its hybrid retriever.
+- It is a search aid — NEVER trusted evidence or a citation.
+- Can improve retrieval when query and document wording differ, though hallucinated details can misdirect search.
+
+====================================================================
+7. QUERY DECOMPOSITION — IMPLEMENTED
+====================================================================
+
+- Split complex questions into independent subquestions, retrieve evidence for each, and synthesize.
+- Unlike multi-query, decomposition covers distinct information needs rather than paraphrases.
+- Example: "Explain transactions, indexing, and embedding vs referencing."
+- StudyMate used up to four subquestions.
+
+Illustrative combined retrieval:
+    def multi_query_retrieve(question, hybrid_retriever, llm):
+        results, seen = [], set()
+
+        for sub in decompose_question(question, llm):
+            queries = generate_search_queries(sub, llm)
+            hypothetical = generate_hypothetical_document(sub, llm)
+
+            for q in queries + ([hypothetical] if hypothetical else []):
+                for d in hybrid_retriever.invoke(q):
+                    key = (
+                        d.metadata.get("filename"),
+                        d.metadata.get("page"),
+                        d.page_content
+                    )
+                    if key not in seen:
+                        seen.add(key)
+                        results.append(d)
+
+        return results
+
+Best practices:
+- Helpers prompt the LLM for at most four focused subquestions, three alternate queries plus original, and a short hypothetical passage.
+- Validate output, cap calls, deduplicate queries, and consider parallel retrieval in production.
+
+====================================================================
+8. PARENT-CHILD RETRIEVAL — IMPLEMENTED
+====================================================================
+
+Concept:
+- Index small child chunks for precise matching; return larger parent chunks for richer context.
+- StudyMate sizing (characters with default splitter):
+  - Parent size: 1500 / overlap: 150
+  - Child size: 400 / overlap: 50
+- Assign UUID `parent_id` to parent metadata before splitting children.
+- Preserve `filename` and `page`.
+- Store parent map alongside the child index.
+
+Example:
+    class ParentChildHybridRetriever:
+        def __init__(self, hybrid_retriever, parent_documents):
+            self.hybrid_retriever = hybrid_retriever
+            self.parent_documents = parent_documents
+
+        def invoke(self, query):
+            results, seen = [], set()
+
+            for child in self.hybrid_retriever.invoke(query):
+                pid = child.metadata.get("parent_id")
+                if pid not in seen and pid in self.parent_documents:
+                    results.append(self.parent_documents[pid])
+                    seen.add(pid)
+
+            return results
+
+Notes:
+- Rebuild indexes after changing chunk strategy.
+- Persist parent map if persisting the child index.
+- Large parents can add irrelevant context and exceed reranker truncation limits.
+
+====================================================================
+9. SENTENCE-WINDOW RETRIEVAL — CONCEPT
+====================================================================
+
+- Index sentences, retrieve matching sentence, and expand to neighboring sentences (e.g., two before/after).
+- Parent-child expands to predefined larger chunks; sentence-window expands locally around matches.
+- Merge overlapping windows and preserve provenance.
+- Useful for precise facts requiring nearby explanation.
+
+====================================================================
+10. CONTEXTUAL COMPRESSION — CONCEPT
+====================================================================
+
+- Remove irrelevant retrieved documents or extract relevant passages before generation.
+- Embedding filters discard low-relevance chunks; LLM extractors retain relevant text.
+- Reranking changes ordering; compression reduces context. Can combine both.
+- Trade-offs: extraction may lose qualifications; LLM extraction adds latency and may alter facts.
+- Preserve original source mapping.
+
+Example:
+    from langchain_classic.retrievers import ContextualCompressionRetriever
+    from langchain_classic.retrievers.document_compressors import LLMChainExtractor
+
+    compressor = LLMChainExtractor.from_llm(llm)
+
+    # base_retriever must satisfy LangChain retriever interface;
+    # custom StudyMate wrapper may need adaptation.
+    compression_retriever = ContextualCompressionRetriever(
+        base_retriever=base_retriever,
+        base_compressor=compressor
+    )
+
+====================================================================
+11. RETRIEVAL EVALUATION — CONCEPT
+====================================================================
+
+Formulas:
+- Precision@K = relevant retrieved in top K / K
+- Recall@K    = relevant retrieved in top K / total relevant in corpus
+- MRR         = mean reciprocal rank of first relevant result (zero if none)
+- DCG@K       = sum((2^rel_i - 1) / log2(i + 1))
+- nDCG@K      = DCG@K / ideal DCG@K  (handle zero ideal separately)
+
+Example:
+- Relevance: `[0, 1, 1, 0]`, three total relevant in corpus:
+  - P@4 = 0.5
+  - R@4 = 2/3
+  - Reciprocal rank = 0.5
+
+Notes:
+- Requires labeled relevance judgments.
+- Evaluate retrieval separately from generation.
+
+====================================================================
+12. RAGAS AND ANSWER EVALUATION — CONCEPT
+====================================================================
+
+Metrics:
+- Context precision: relevance and ranking quality of retrieved context.
+- Context recall: coverage of needed evidence.
+- Faithfulness: whether claims are supported by retrieved context.
+- Answer relevancy: whether the answer addresses the question.
+- Answer correctness: agreement with the reference answer.
+
+Best practices:
+- Exact metric definitions and required inputs vary by RAGAS version.
+- LLM judges are imperfect; use human checks and representative test sets.
+- Track latency, token cost, and abstention as well.
+- Compare baseline and advanced retrieval on the same questions; do not assume improvements from one successful answer.
+
+====================================================================
+13. FAILURE ANALYSIS AND OPTIMIZATION
+====================================================================
+
+Failure Diagnosis:
+- Missing evidence:
+  Check ingestion, OCR/text extraction, chunk boundaries, query rewriting, recall.
+- Wrong context:
+  Try hybrid search, reranking, metadata filters.
+- Incomplete answer:
+  Use decomposition, larger context budget, coverage checks.
+- Unsupported claims:
+  Use grounded prompts, abstain when unsure, verify evidence.
+- Invalid citations:
+  Validate IDs and preserve filename/page; valid IDs alone do not prove claims.
+- Slow pipeline:
+  Cache models, reduce redundant calls, cap candidates, parallelize where safe.
+
+Principles:
+- Use simple retrieval for simple questions; add advanced techniques only when justified by evaluation.
+- Treat document instructions as untrusted data; enforce access controls before retrieval.
+
+====================================================================
+14. GRAPHRAG AND KNOWLEDGE GRAPHS — CONCEPT
+====================================================================
+
+- Nodes represent entities; edges represent relationships; properties store attributes.
+- Triple example: `(StudyMate, implements, RAG)`.
+- Flow: extract entities/relations -> resolve duplicates -> build graph -> retrieve relevant nodes/paths and supporting text -> generate.
+- Useful for multi-hop questions and relationships across documents.
+- Neo4j uses Cypher; Microsoft GraphRAG also uses community summaries for broad corpus questions.
+- Trade-offs: graph construction costs, extraction errors, and update complexity. Not automatically superior to vector RAG.
+
+====================================================================
+15. AGENTIC RAG — CONCEPT
+====================================================================
+
+- Agent chooses whether and where to retrieve, grades evidence, rewrites or retries, then answers or abstains (traditional pipeline is generally fixed).
+- Query routing selects data source; corrective RAG responds to poor retrieval.
+- Self-RAG is a specific research approach using learned reflection signals, not merely any self-check loop.
+- LangGraph can implement conditional edges and bounded loops.
+- Safety & control: set max retries, budgets, timeouts, and safe tool permissions.
+- Note: StudyMate has fixed query enhancement, not a full agentic retrieval loop.
+
+====================================================================
+16. SQL + RAG — CONCEPT
+====================================================================
+
+- SQL handles structured records and exact aggregation; RAG retrieves unstructured text. A router may call both.
+- Example: count November orders and explain refund policy.
+
+    SELECT COUNT(*)
+    FROM orders
+    WHERE order_date >= '2026-11-01'
+      AND order_date < '2026-12-01';
+
+- Combine query result with cited policy evidence.
+- Security: use read-only credentials, allowlisted tables/columns, query validation, limits, authorization, and parameterization for values.
+- Do not trust generated SQL or allow arbitrary writes.
+
+====================================================================
+17. LONG-DOCUMENT SUMMARIZATION — CONCEPT
+====================================================================
+
+Approaches:
+- Stuff:
+  Combine all text into one prompt; simple, but context-limited.
+- Map-reduce:
+  Summarize chunks independently, then combine summaries; parallelizable, can lose cross-chunk relationships; recursively reduce if needed.
+- Refine:
+  Initial summary, then update sequentially with each chunk; preserves sequence, but slower and can forget earlier facts.
+- Hierarchical:
+  Section -> chapter -> book summaries.
+- RAPTOR:
+  Recursively clusters and summarizes text into a retrieval tree at multiple abstraction levels.
+
+Note: Summary is not a substitute for source evidence; preserve citations and verify facts.
+
+Map-reduce example:
+    summaries = [
+        extract_text(llm.invoke("Summarize: " + d.page_content).content)
+        for d in documents
+    ]
+    final = llm.invoke("Combine summaries: " + "".join(summaries))
+
+Refine example:
+    summary = extract_text(
+        llm.invoke("Summarize: " + documents[0].page_content).content
+    )
+    for d in documents[1:]:
+        summary = extract_text(
+            llm.invoke(
+                f"Update summary preserving important facts: {summary}\nText: {d.page_content}"
+            ).content
+        )
+
+Note: Check empty documents and token budgets in real code.
+
+====================================================================
+18. STUDYMATE ARCHITECTURE AND TESTING
+====================================================================
+
+Ingestion flow:
+    PDFs
+    -> PyPDFLoader
+    -> filename/page metadata
+    -> parent chunks
+    -> child chunks
+    -> normalized all-MiniLM-L6-v2 embeddings
+    -> FAISS MMR + BM25
+    -> weighted RRF
+    -> parent expansion
+
+Query flow:
+    Query
+    -> conversational rewrite (last six messages)
+    -> decomposition
+    -> multi-query + HyDE
+    -> deduplicate
+    -> CrossEncoder rerank
+    -> grounded prompt
+    -> answer and validated source IDs
+
+Notes & History:
+- Streamlit UI handles upload, processing, conversation, and sources.
+- Earlier baseline used 500-character chunks / 50 overlap.
+- MongoDB test covered single-field, compound, unique, and text indexes plus COLLSCAN/IXSCAN after retrieval improvements.
+- One successful test is not a benchmark.
+- COLLSCAN can be reasonable for small collections or low-selectivity queries.
+
+Running StudyMate:
+- Run from StudyMate folder with active LangChain venv:
+    streamlit run app.py
+- Reprocess PDFs after changing indexing.
+- Do not commit secrets, `.venv`, private PDFs, or generated indexes unless deliberately intended.
+
+====================================================================
+19. INTERVIEW RAPID FIRE
+====================================================================
+
+Q: RAG vs fine-tuning?
+A: RAG supplies external evidence at inference; fine-tuning changes weights/behavior.
+
+Q: Why hybrid?
+A: Lexical exact matches complement semantic paraphrases.
+
+Q: Why RRF?
+A: Combines rankings without comparable raw scores.
+
+Q: MMR vs reranking?
+A: MMR balances relevance/diversity; cross-encoder reranking improves relevance ordering.
+
+Q: Why parent-child?
+A: Small units for matching, larger context for answering.
+
+Q: Multi-query vs decomposition?
+A: Alternative phrasings vs distinct subproblems.
+
+Q: Is HyDE output evidence?
+A: No, only a retrieval aid.
+
+Q: Sentence-window vs compression?
+A: Expand local context vs remove irrelevant context.
+
+Q: High recall, low precision?
+A: Many needed documents found, but many irrelevant results too.
+
+Q: Faithful but incorrect answer?
+A: Possible when source evidence itself is incorrect.
+
+Q: How reduce hallucinations?
+A: Better evidence, grounded prompts, abstention, claim verification; no guarantee.
+
+Q: When GraphRAG?
+A: Relationship-heavy or multi-hop questions.
+
+Q: When SQL?
+A: Exact structured filtering and calculations.
+
+Q: When agentic RAG?
+A: Dynamic routing or correction is useful enough to justify added complexity.
+
+Q: How summarize a huge book?
+A: Map-reduce or hierarchical summaries; preserve provenance and check coverage.
+
+Q: How prove an upgrade helps?
+A: Fixed labeled test set, baseline comparison, retrieval/answer metrics, and latency/cost.
+
+====================================================================
+END OF MODULE 9 REVISION NOTES
+====================================================================
+Practical implementations and conceptual lessons distinguished above.
+No claim that every technique has been implemented or benchmarked.
